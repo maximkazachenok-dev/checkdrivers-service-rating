@@ -1,0 +1,35 @@
+name: PRIMUM Pages
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency:
+  group: primum-pages
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: node --test tests/*.cjs
+      - run: node build.cjs
+        env:
+          PRIMUM_API_URL: ${{ secrets.PRIMUM_API_URL }}
+          PRIMUM_SHARED_TOKEN: ${{ secrets.PRIMUM_SHARED_TOKEN }}
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: dist
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: deployment

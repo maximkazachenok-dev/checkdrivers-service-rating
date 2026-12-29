@@ -1,0 +1,21 @@
+name: PRIMUM stability
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: |
+          node --check app.js
+          node --check sw.js
+          node --check content.js
+          node --check < Code.gs
+          node --test tests/*.cjs
+      - run: node build.cjs && node --check dist/app.js
+        env:
+          PRIMUM_API_URL: https://script.google.com/macros/s/test/exec
+          PRIMUM_SHARED_TOKEN: test-only
