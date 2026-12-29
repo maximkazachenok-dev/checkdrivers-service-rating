@@ -1,5 +1,6 @@
 /* PRIMUM service worker — офлайн-оболочка + фоновая досылка ответов. */
-const CACHE = 'primum-shell-v29';
+importScripts('./app.js');
+const CACHE = SHELL_CACHE;
 const SHELL = [
   './',
   './index.html',
@@ -100,19 +101,13 @@ const INFO = [
 ];
 
 self.addEventListener('install', (e) => {
-  // Файлы кладём в кэш ПООДИНОЧКЕ. cache.addAll() атомарен: один недостающий
-  // файл (например, не залитый на хостинг) обрушивал установку целиком,
-  // из-за чего новый service worker не активировался и устройство
-  // продолжало работать на старом коде.
-  e.waitUntil(
-    caches.open(CACHE).then((c) =>
-      Promise.all(SHELL.map((url) =>
-        c.add(url).catch((err) => {
-          console.warn('[PRIMUM SW] Не удалось закэшировать', url, err && err.message);
-        })
-      ))
-    ).then(() => self.skipWaiting())
-  );
+  // Обязательные файлы обновляются вместе. Остальные можно докачать позже.
+  e.waitUntil((async () => {
+    const cache = await caches.open(CACHE);
+    await cache.addAll(SHELL.slice(0, 5).map(url => new Request(url, { cache: 'reload' })));
+    await Promise.all(SHELL.slice(5).map(url => cache.add(url).catch(() => {})));
+    await self.skipWaiting();
+  })());
 });
 
 /** Докачка памяток по одной, только тех, которых ещё нет в кэше. */
@@ -132,7 +127,7 @@ self.addEventListener('message', (e) => {
 self.addEventListener('activate', (e) => {
   e.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))
+      Promise.all(keys.filter((k) => k.startsWith('primum-shell-') && k !== CACHE).map((k) => caches.delete(k)))
     ).then(() => self.clients.claim())
   );
 });
@@ -151,33 +146,30 @@ self.addEventListener('fetch', (e) => {
   const file = url.pathname.split('/').pop();
   const netFirst = req.mode === 'navigate' || NET_FIRST.indexOf(file) !== -1;
 
-  if (netFirst) {
-    e.respondWith(
-      fetch(req).then((res) => {
-        const copy = res.clone();
-        caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {});
-        return res;
-      }).catch(() => caches.match(req).then((hit) => hit || caches.match('./index.html')))
-    );
-  } else {
-    // Картинки и иконки почти не меняются — их быстрее отдавать из кэша.
-    e.respondWith(
-      caches.match(req).then((hit) => hit || fetch(req).then((res) => {
-        const copy = res.clone();
-        caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {});
-        return res;
-      }))
-    );
-  }
+  e.respondWith((async () => {
+    const cache = await caches.open(CACHE);
+    const hit = await cache.match(req);
+    if (!netFirst && hit) return hit;
+    const fallback = hit || (req.mode === 'navigate' && await cache.match('./index.html'));
+    try {
+      const res = await fetch(req);
+      if (!res.ok) return fallback || res;
+      await cache.put(req, res.clone()).catch(() => {});
+      return res;
+    } catch (err) {
+      if (fallback) return fallback;
+      throw err;
+    }
+  })());
 });
 
-// Background Sync: когда сеть вернётся, будим страницу — она досылает очередь из IndexedDB.
-self.addEventListener('sync', (e) => {
-  if (e.tag === 'primum-flush') {
-    e.waitUntil(
-      self.clients.matchAll({ includeUncontrolled: true }).then((clients) => {
-        clients.forEach((c) => c.postMessage({ type: 'flush-queue' }));
-      })
-    );
-  }
+self.addEventListener('sync', e => {
+  if (e.tag !== 'primum-flush') return;
+  e.waitUntil((async () => {
+    apiUrlOverride = (await idbGet('kv', 'api_url')) || '';
+    const failed = await drainQueue(null);
+    const clients = await self.clients.matchAll();
+    clients.forEach(c => c.postMessage({ type: 'queue-changed' }));
+    if (failed) throw new Error('delivery_pending');
+  })());
 });

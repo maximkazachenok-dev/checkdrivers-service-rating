@@ -1,10 +1,10 @@
 /* PRIMUM PWA — логика приложения.
- * Настройка: API_URL (URL веб-приложения Apps Script) и тот же SHARED_TOKEN, что в Code.gs. */
+ * Настройка: API_URL (URL веб-приложения Apps Script) и тот же SHARED_TOKEN, что в свойствах Apps Script. */
 
 const CONFIG = {
-  API_URL: 'https://script.google.com/macros/s/AKfycbynbShMxoDI44rrbZRf-KlqZtjbi89RnmeDtw--V60gidjyUdr03sDW-fHz8pW-sJ7w/exec',
-  SHARED_TOKEN: 'primum-fleet-8842-xyz',
-  APP_VERSION: '2.8.3',
+  API_URL: 'PASTE_API_URL',
+  SHARED_TOKEN: 'PASTE_SHARED_TOKEN',
+  APP_VERSION: '2.9.0',
   SERVICE_CENTERS: ['Минск', 'Челябинск', 'Улан-Удэ', 'Алматы']
   // Список сотрудников и автопарк грузятся с сервера (листы Employees и Fleet)
   // и кэшируются в IndexedDB. Пароли на клиент не передаются никогда.
@@ -19,6 +19,7 @@ const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const HO_MAX_PHOTOS = 10;
 
 /* ---------- IndexedDB ---------- */
+const SHELL_CACHE = 'primum-shell-v30';
 const DB_NAME = 'primum';
 const DB_VER = 3;   // v2 — отчёты о приёме/сдаче ТС, v3 — снимки документов
 function openDB() {
@@ -31,7 +32,7 @@ function openDB() {
       if (!db.objectStoreNames.contains('handover')) db.createObjectStore('handover', { keyPath: 'client_id' });
       if (!db.objectStoreNames.contains('docs')) db.createObjectStore('docs', { keyPath: 'id' });
     };
-    r.onsuccess = () => res(r.result);
+    r.onsuccess = () => { r.result.onversionchange = () => r.result.close(); res(r.result); };
     r.onerror = () => rej(r.error);
   });
 }
@@ -39,14 +40,16 @@ async function idbPut(store, value, key) {
   const db = await openDB();
   return new Promise((res, rej) => {
     const tx = db.transaction(store, 'readwrite');
+    db.close(); // Открытая транзакция завершится до закрытия.
     tx.objectStore(store).put(value, key);
-    tx.oncomplete = res; tx.onerror = () => rej(tx.error);
+    tx.oncomplete = res; tx.onabort = () => rej(tx.error);
   });
 }
 async function idbGet(store, key) {
   const db = await openDB();
   return new Promise((res, rej) => {
     const tx = db.transaction(store, 'readonly');
+    db.close(); // Открытая транзакция завершится до закрытия.
     const rq = tx.objectStore(store).get(key);
     rq.onsuccess = () => res(rq.result); rq.onerror = () => rej(rq.error);
   });
@@ -55,6 +58,7 @@ async function idbAll(store) {
   const db = await openDB();
   return new Promise((res, rej) => {
     const tx = db.transaction(store, 'readonly');
+    db.close(); // Открытая транзакция завершится до закрытия.
     const rq = tx.objectStore(store).getAll();
     rq.onsuccess = () => res(rq.result || []); rq.onerror = () => rej(rq.error);
   });
@@ -63,8 +67,9 @@ async function idbDel(store, key) {
   const db = await openDB();
   return new Promise((res, rej) => {
     const tx = db.transaction(store, 'readwrite');
+    db.close(); // Открытая транзакция завершится до закрытия.
     tx.objectStore(store).delete(key);
-    tx.oncomplete = res; tx.onerror = () => rej(tx.error);
+    tx.oncomplete = res; tx.onabort = () => rej(tx.error);
   });
 }
 
@@ -204,21 +209,20 @@ function showVersionWarning() {
   if (btn) btn.addEventListener('click', hardReset);
 }
 
-/** Снимает service worker, чистит кэш и хранилище, перезагружает. */
+// Обновляем только файлы приложения. При недоступной сети сохраняем офлайн-копию.
 async function hardReset() {
   try {
-    if (navigator.serviceWorker) {
-      const regs = await navigator.serviceWorker.getRegistrations();
-      for (const r of regs) await r.unregister();
-    }
-    const keys = await caches.keys();
-    for (const k of keys) await caches.delete(k);
-    indexedDB.deleteDatabase(DB_NAME);
-  } catch (e) { /* всё равно перезагружаем */ }
-  setTimeout(() => location.reload(true), 500);
+    const reg = navigator.serviceWorker && await navigator.serviceWorker.getRegistration();
+    if (reg) await reg.update();
+    const cache = await caches.open(SHELL_CACHE);
+    const files = ['./', './index.html', './app.js', './content.js', './manifest.webmanifest'];
+    await cache.addAll(files.map(path => new Request(path, { cache: 'reload' })));
+    location.reload();
+  } catch (_) {
+    window.alert('Обновить приложение не удалось. Проверьте подключение и повторите попытку. Данные сохранены.');
+  }
 }
 
-/* ---------- Нормализация ---------- */
 const CYR_TO_LAT = { 'А':'A','В':'B','С':'C','Е':'E','Н':'H','К':'K','М':'M',
                      'О':'O','Р':'P','Т':'T','У':'Y','Х':'X','І':'I' };
 /** Номер ТС: латиница, без пробелов и дефисов. */
@@ -300,7 +304,7 @@ function goTo(id) {
 /* ---------- Загрузка справочников ---------- */
 async function loadBootstrap() {
   const cached = await idbGet('kv', 'bootstrap').catch(() => null);
-  if (cached && cached.employees && cached.employees.length) {
+  if (cached && Array.isArray(cached.employees) && cached.fleet) {
     state.employees = cached.employees;
     state.engineers = cached.engineers || [];
     state.topics = cached.topics || [];
@@ -737,11 +741,18 @@ function paintAssignment() {
 async function refreshAssignment() {
   if (!state.session || !navigator.onLine) return;
   try {
+    const current = state.session;
     const data = await apiGet({ token: CONFIG.SHARED_TOKEN, assign: state.session.fio,
                                 session: state.session.key || '' });
+    if (state.session !== current) return;
+    if (data && data.error === 'bad_session') {
+      await doLogout();
+      setFieldError('#in-pwd', '#err-login', 'Срок сеанса истёк. Войдите снова.');
+      return;
+    }
     // Развёртывание старой версии не знает про assign и отвечает справочниками —
     // такой ответ распознаём по отсутствию fio и оставляем закрепление как есть.
-    if (!data || !data.ok || !data.fio || typeof data.tractor !== 'string') return;
+    if (!data || !data.ok || data.fio !== current.fio || typeof data.tractor !== 'string') return;
     state.session.tractor = data.tractor;
     state.session.trailer = data.trailer || '';
     if (data.features) { state.features = Object.assign({}, state.features, data.features); applyFeatures(); }
@@ -789,6 +800,7 @@ async function doLogin() {
       $('#in-pwd').value = '';
       setFieldError('#in-pwd', '#err-login', '');
       enterHome();
+      flushQueue();
     } else if (data.error === 'too_many_attempts') {
       setFieldError('#in-pwd', '#err-login',
         'Слишком много попыток. Подождите 15 минут и попробуйте снова.');
@@ -843,8 +855,14 @@ function shortName(fio) {
 }
 
 async function doLogout() {
-  await idbDel('kv', 'session').catch(() => {});
   state.session = null;
+  docDraft = docCorners = null;
+  closeZoom();
+  $('#doc-list').replaceChildren();
+  $('#doc-preview-img').removeAttribute('src');
+  $('#doc-edit-img').removeAttribute('src');
+  $('#pending').hidden = true;
+  await idbDel('kv', 'session').catch(() => window.alert('Не удалось удалить сохранённый вход. Проверьте хранилище устройства.'));
   $('#in-fio').value = '';
   $('#in-pwd').value = '';
   const rememberBox = $('#in-remember');
@@ -901,37 +919,133 @@ async function sendPayload(payload) {
   // apiUrl(), а не CONFIG.API_URL: иначе при адресе, заданном через «Диагностику»,
   // запись уходила бы на старый сервер, а подтверждение спрашивалось у нового —
   // и каждая отправка заканчивалась бы «сервер не подтвердил запись».
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 25000);
   await fetch(apiUrl(), {
+    signal: ctrl.signal,
     method: 'POST',
     mode: 'no-cors',
     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
     body: JSON.stringify(payload)
-  });
+  }).finally(() => clearTimeout(timer));
   // Доставку подтверждаем отдельным GET: он проходит CORS нормально.
   await new Promise((r) => setTimeout(r, 1200));
-  const data = await apiGet({ token: CONFIG.SHARED_TOKEN, check_id: payload.client_id });
-  if (!data.delivered) throw new Error('not_delivered');
+  const data = await apiGet({ token: CONFIG.SHARED_TOKEN, check_id: payload.client_id },
+    { noFallback: typeof document === 'undefined' });
+  if (!data.ok || !data.delivered) throw new Error('not_delivered');
   return { ok: true };
 }
 
-async function flushQueue() {
-  if (!navigator.onLine) return;
-  const items = await idbAll('queue').catch(() => []);
-  for (const item of items) {
-    // Запись могла попасть в очередь до входа — тогда ключа в ней нет.
-    // Досылаем с текущим ключом, иначе сервер её не примет.
-    if (!item.session && state.session && state.session.key) item.session = state.session.key;
-    try { await sendPayload(item); await idbDel('queue', item.client_id); }
-    catch (_) { /* оставляем в очереди до следующей попытки */ }
+// Страница и Service Worker используют одну реализацию доставки.
+// Между вкладками и worker повторную запись исключает appendUnique на сервере.
+const sending = new Map();
+function deliver(item) {
+  const id = item.client_id;
+  if (sending.has(id)) return sending.get(id);
+  const work = (async () => {
+    await sendPayload(item);
+    await idbDel('queue', id).catch(() => {});
+    await idbPut('kv', Date.now(), 'lastDelivery').catch(() => {});
+  })().finally(() => sending.delete(id));
+  sending.set(id, work);
+  return work;
+}
+
+function requestSync() {
+  if (navigator.serviceWorker && 'SyncManager' in window) {
+    navigator.serviceWorker.ready.then(reg => reg.sync.register('primum-flush')).catch(() => {});
   }
-  updatePending();
+}
+
+async function submitRecord(payload, btn) {
+  if (btn.dataset.busy) return;
+  const current = state.session;
+  if (!current || !current.fio) { btn.disabled = false; return; }
+  // Если подтверждение и локальная запись одновременно не удались,
+  // повтор той же формы должен использовать прежний client_id.
+  const signature = JSON.stringify({ ...payload, token: null, session: null, client_id: null });
+  if (btn.retry && btn.retry.signature === signature) payload.client_id = btn.retry.id;
+  btn.retry = null;
+  const label = btn.textContent;
+  btn.dataset.busy = '1';
+  btn.textContent = 'Отправляем…';
+  let saved = false;
+  const appeal = payload.kind === 'appeal';
+  const steps = appeal ? [] : [state.surveyDots, state.surveyOf];
+  try {
+    try {
+      await idbPut('queue', payload);
+      saved = true;
+    } catch (_) { /* Попробуем доставить сразу. */ }
+    if (!navigator.onLine) throw new Error('offline');
+    await deliver(payload);
+    if (state.session === current) {
+      if (appeal) showThanks('Обращение<br>отправлено', 'Ваше обращение передано в отдел контроля.');
+      else showThanks('Спасибо<br>за ваш отзыв!', 'Ваша оценка передана в службу контроля качества.', ...steps);
+    }
+  } catch (e) {
+    if (saved) {
+      requestSync();
+      if (state.session === current) showThanks(appeal ? 'Обращение<br>сохранено' : 'Ответ<br>сохранён', queueMessage(e), ...steps);
+    } else {
+      btn.retry = { signature, id: payload.client_id };
+      btn.disabled = false;
+      window.alert('Сохранить на устройстве не удалось. Доставка не подтверждена. Проверьте связь и свободное место. Форма оставлена открытой.');
+    }
+  } finally {
+    delete btn.dataset.busy;
+    btn.textContent = label;
+    updatePending();
+  }
+}
+
+async function drainQueue(current) {
+  const items = await idbAll('queue');
+  let failed = 0;
+  for (const item of items) {
+    if (current) {
+      if (current !== state.session) break;
+      if (!current.fio || item.employee !== current.fio) continue;
+      if (current.key) item.session = current.key;
+    }
+    // В фоне отправляем только записи с собственным ключом.
+    if (!item.session || !item.employee) { if (current) failed++; continue; }
+    try { await deliver(item); }
+    catch (_) { failed++; }
+  }
+  return failed;
+}
+
+let flushing = false;
+async function flushQueue(manual = false) {
+  if (flushing || !state.session) return;
+  if (!navigator.onLine) {
+    updatePending();
+    if (manual) window.alert('Нет подключения к интернету.');
+    return;
+  }
+  flushing = true;
+  try {
+    if (await drainQueue(state.session)) {
+      requestSync();
+      if (manual) window.alert('Не все записи подтверждены. Попробуйте позже или войдите заново.');
+    }
+  } catch (_) {
+    if (manual) window.alert('Не удалось прочитать очередь.');
+  } finally {
+    flushing = false;
+    updatePending();
+  }
 }
 
 async function updatePending() {
-  const items = await idbAll('queue').catch(() => []);
   const badge = $('#pending');
-  if (items.length) { badge.hidden = false; badge.textContent = 'Не отправлено: ' + items.length; }
-  else badge.hidden = true;
+  if (!badge) return;
+  const items = await idbAll('queue').catch(() => null);
+  const user = state.session && state.session.fio;
+  const count = items && items.filter(p => p.employee === user).length;
+  badge.hidden = !user || count === 0;
+  badge.textContent = items ? 'Не отправлено: ' + count + ' · Повторить' : 'Очередь недоступна · Повторить';
 }
 
 async function submit() {
@@ -952,23 +1066,7 @@ async function submit() {
     app_version: CONFIG.APP_VERSION
   };
 
-  // Сначала в очередь — гарантия сохранности, потом попытка отправки.
-  await idbPut('queue', payload).catch(() => {});
-  try {
-    if (apiUrl().startsWith('PASTE')) throw new Error('not_configured');
-    await sendPayload(payload);
-    await idbDel('queue', payload.client_id);
-    showThanks('Спасибо<br>за ваш отзыв!',
-               'Ваша оценка зафиксирована и передана в службу контроля качества.',
-               state.surveyDots, state.surveyOf);
-  } catch (e) {
-    console.error('[PRIMUM] Ошибка отправки:', e);
-    showThanks('Ответ<br>сохранён', queueMessage(e), state.surveyDots, state.surveyOf);
-    if ('serviceWorker' in navigator && 'SyncManager' in window) {
-      navigator.serviceWorker.ready.then((reg) => reg.sync.register('primum-flush')).catch(() => {});
-    }
-  }
-  updatePending();
+  await submitRecord(payload, btn);
 }
 
 /* ---------- Диагностика ----------
@@ -1008,15 +1106,34 @@ async function renderDiag() {
   add('Версия серверной части', state.serverVersion || 'не сообщена', state.serverVersion ? 'good' : '');
   if (state.serverOutdated) add('ВНИМАНИЕ', 'развёртывание устарело', 'bad');
 
-  const ok = state.bootLoaded && state.employees.length > 0;
+  const ok = state.bootLoaded;
   add('Справочники', ok
       ? state.employees.length + ' сотр., ' + state.engineers.length + ' инж., ' +
         state.fleet.tractors.length + ' тягачей'
       : 'не загружены', ok ? 'good' : 'bad');
   if (state.lastBootError) add('Последняя ошибка', state.lastBootError, 'bad');
 
-  const queued = await idbAll('queue').catch(() => []);
-  add('Неотправленных записей', String(queued.length), queued.length ? 'bad' : 'good');
+  try {
+    const last = await idbGet('kv', 'lastDelivery');
+    add('Последняя доставка', last ? new Date(last).toLocaleString('ru-RU') : 'нет данных');
+    for (const [store, label] of [['docs', 'Страниц документов'], ['handover', 'Отчётов о ТС']]) {
+      const db = await openDB();
+      const tx = db.transaction(store, 'readonly');
+      db.close();
+      const count = await new Promise((resolve, reject) => {
+        const request = tx.objectStore(store).count();
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      add(label + ' на устройстве', String(count));
+    }
+  } catch (_) { add('Хранилище', 'недоступно', 'bad'); }
+  try {
+    const { quota, usage } = await navigator.storage.estimate();
+    if (Number.isFinite(quota - usage)) add('Доступно приложению', '≈ ' + Math.floor((quota - usage) / 1048576) + ' МБ');
+  } catch (_) { /* браузер не предоставляет оценку */ }
+  const queued = await idbAll('queue').catch(() => null);
+  add('Неотправленных записей', queued ? String(queued.length) : 'неизвестно', !queued || queued.length ? 'bad' : 'good');
   add('Сессия', state.session ? state.session.fio : 'не выполнен вход');
 
   $('#diag-list').innerHTML = rows.map((r) =>
@@ -1056,7 +1173,7 @@ async function diagSaveUrl() {
   state.employees = [];
   await loadBootstrap();
   await renderDiag();
-  const ok = state.employees.length > 0;
+  const ok = state.bootLoaded && !state.lastBootError;
   diagOut(ok
     ? 'УСПЕХ: сотрудников загружено ' + state.employees.length +
       ', инженеров ' + state.engineers.length +
@@ -1130,18 +1247,8 @@ async function diagCheckLogin() {
 
 /** Полный сброс: снимает service worker, чистит кэш и хранилище. */
 async function diagReset() {
-  if (!window.confirm('Сбросить кэш и данные приложения? Неотправленные ответы будут потеряны.')) return;
-  diagOut('Сброс...');
-  try {
-    if (navigator.serviceWorker) {
-      const regs = await navigator.serviceWorker.getRegistrations();
-      for (const r of regs) await r.unregister();
-    }
-    const keys = await caches.keys();
-    for (const k of keys) await caches.delete(k);
-    indexedDB.deleteDatabase(DB_NAME);
-  } catch (e) { /* продолжаем в любом случае */ }
-  setTimeout(() => location.reload(true), 600);
+  diagOut('Проверяем обновления…');
+  await hardReset();
 }
 
 /* ---------- Масштаб при вводе ----------
@@ -1470,24 +1577,9 @@ async function submitAppeal() {
     app_version: CONFIG.APP_VERSION
   };
 
-  await idbPut('queue', payload).catch(() => {});
-  try {
-    if (apiUrl().startsWith('PASTE')) throw new Error('not_configured');
-    await sendPayload(payload);
-    await idbDel('queue', payload.client_id);
-    showThanks('Обращение<br>отправлено',
-               'Ваше обращение передано в отдел контроля. С вами свяжутся при необходимости.');
-  } catch (e) {
-    console.error('[PRIMUM] Ошибка отправки обращения:', e);
-    showThanks('Обращение<br>сохранено', queueMessage(e));
-    if ('serviceWorker' in navigator && 'SyncManager' in window) {
-      navigator.serviceWorker.ready.then((reg) => reg.sync.register('primum-flush')).catch(() => {});
-    }
-  }
-  updatePending();
+  await submitRecord(payload, btn);
 }
 
-/** Экран благодарности. dots/of — последний шаг опроса; для остальных разделов 0. */
 function showThanks(heading, note, dots, of) {
   $('#thanks-h').innerHTML = heading;
   $('#thanks-note').textContent = note;
@@ -1508,6 +1600,7 @@ function queueMessage(e) {
 /* ---------- Обращение: старт и сброс ---------- */
 
 function startAppeal() {
+  $('#btn-appeal-send').retry = null;
   if (!featureOn('inbox')) return;
   state.vehicle = state.topic = state.topicCustom = state.message = '';
   $('#in-vehicle').value = '';
@@ -2170,7 +2263,11 @@ function dataUrlToBlob(dataUrl) {
 }
 
 async function docPages() {
-  const list = await idbAll('docs').catch(() => []);
+  const current = state.session;
+  if (!current || !current.fio) return [];
+  const all = await idbAll('docs').catch(() => []);
+  if (state.session !== current) return [];
+  const list = all.filter(p => p.employee === current.fio);
   return list.sort((a, b) => a.created_at - b.created_at);
 }
 
@@ -2199,12 +2296,14 @@ async function openDocs() {
 
 /** Снимок с камеры: обработка и переход к разбору. */
 async function onDocFile(file) {
+  const current = state.session;
   const btn = $('#doc-shot');
   const prev = btn.textContent;
   btn.disabled = true;
   btn.textContent = 'Обработка снимка...';
   try {
     const page = await processDocPhoto(file);
+    if (!current || current !== state.session) return;
     if (!page) throw new Error('warp');
     docDraft = page;
     showDocResult();
@@ -2242,8 +2341,10 @@ function showDocResult() {
 }
 
 async function keepDocPage() {
-  if (!docDraft) return;
+  if (!docDraft || !state.session) return;
+  const current = state.session;
   const pages = await docPages();
+  if (!docDraft || current !== state.session) return;
   if (pages.length >= DOC_MAX_PAGES) {
     $('#doc-hint').textContent = 'Достигнут предел в ' + DOC_MAX_PAGES + ' страниц.';
     goTo('view-docs');
@@ -2258,6 +2359,7 @@ async function keepDocPage() {
   };
   try {
     await idbPut('docs', page);
+    if (current !== state.session) return;
     docDraft = null;
     await renderDocList();
     $('#doc-hint').textContent = 'Страница сохранена. Нажмите на неё, чтобы посмотреть; крестик — удалить.';
@@ -2344,6 +2446,7 @@ async function shareDocPages(pages) {
 
 /* ---------- Опрос: старт и сброс ---------- */
 function startSurvey() {
+  $('#btn-submit').retry = null;
   if (!featureOn('rating')) return;
   state.service = state.comment = '';
   state.rating = null;
@@ -2439,6 +2542,7 @@ async function init() {
   on('#diag-url-save', 'click', diagSaveUrl);
   on('#diag-login', 'click', diagCheckLogin);
   on('#diag-reset', 'click', diagReset);
+  on('#pending', 'click', () => flushQueue(true));
   on('#btn-logout', 'click', doLogout);
 
   // главная
@@ -2487,7 +2591,13 @@ async function init() {
   });
   on('#doc-list', 'click', async (e) => {
     const del = e.target.closest('.ph-del');
-    if (del) { await idbDel('docs', del.dataset.id).catch(() => {}); await renderDocList(); return; }
+    if (del) {
+      if ((await docPages()).some(p => p.id === del.dataset.id)) {
+        await idbDel('docs', del.dataset.id).catch(() => window.alert('Не удалось удалить страницу'));
+      }
+      await renderDocList();
+      return;
+    }
     const img = e.target.closest('img');
     if (img) openZoom(img.src, img.alt);
   });
@@ -2616,16 +2726,20 @@ async function init() {
 
   flushQueue();
   updatePending();
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) { refreshAssignment(); flushQueue(); }
+  });
   window.addEventListener('online', () => { loadBootstrap(); flushQueue(); refreshAssignment(); });
   window.addEventListener('offline', () => { updateBootStatus(); updateFleetStatus(); });
   if (navigator.serviceWorker && navigator.serviceWorker.addEventListener) {
     navigator.serviceWorker.addEventListener('message', (e) => {
+      if (e.data && e.data.type === 'queue-changed') updatePending();
       if (e.data && e.data.type === 'flush-queue') flushQueue();
     });
   }
 }
 
-document.addEventListener('DOMContentLoaded', () => {
+if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded', () => {
   // Любая непредвиденная ошибка не должна оставлять пользователя
   // с молча неработающим приложением.
   init().catch((e) => {
@@ -2634,7 +2748,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 });
 
-if ('serviceWorker' in navigator) {
+if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
     // Картинки раздела «Информация» докачиваются в кэш с задержкой, чтобы не
